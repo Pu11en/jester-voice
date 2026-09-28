@@ -262,10 +262,9 @@ test("brain failure waits for turn acceptance, plays the cached notice, and pres
     assert.equal(voice.played.length, 1);
     assert.deepEqual(voice.played[0].stream, clip);
     assert.equal(worker.sent.some((message) => message.op === "say"), false, "the fallback uses cached audio, not Kokoro or Luna");
-    assert.deepEqual(transcript.rows, [
-      ["owner", "Question?"],
-      ["Jester", "I can't reach Luna right now. My voice controls still work."],
-    ]);
+    assert.deepEqual(transcript.rows, [["owner", "Question?"]], "unplayed audio is not transcribed");
+    voice.player.emit("stateChange", { status: "playing" }, { status: "idle" });
+    assert.deepEqual(transcript.rows.at(-1), ["Jester", "I can't reach Luna right now. My voice controls still work."]);
 
     events("turn_end", { text: "Jester, leave" });
     await tick();
@@ -275,7 +274,8 @@ test("brain failure waits for turn acceptance, plays the cached notice, and pres
 
 test("owner speech interrupts the cached unavailable notice", async () => {
   const clip = Buffer.from([1, 2, 3, 4]);
-  await withConversation({ brainAsk: async function* () { throw new Error("Codex unavailable"); } }, async ({ events, voice, conversation }) => {
+  const transcript = { rows: [], record(...row) { this.rows.push(row); } };
+  await withConversation({ brainAsk: async function* () { throw new Error("Codex unavailable"); }, transcript }, async ({ events, voice, conversation }) => {
     conversation.unavailableClip = clip;
     events("turn_end", { text: "Question?" });
     await tick();
@@ -283,6 +283,31 @@ test("owner speech interrupts the cached unavailable notice", async () => {
     events("speech_start");
     assert.equal(voice.stopped, 1);
     assert.equal(conversation.localClipId, null);
+    assert.deepEqual(transcript.rows.at(-1), ["Jester", "I"]);
+  });
+});
+
+test("a Luna failure after its first sentence plays the cached notice after that sentence", async () => {
+  const clip = Buffer.from([1, 2, 3, 4]);
+  const transcript = { rows: [], record(...row) { this.rows.push(row); } };
+  await withConversation({
+    brainAsk: async function* () { yield "First sentence."; throw new Error("Luna dropped out"); },
+    transcript,
+  }, async ({ events, worker, voice, conversation }) => {
+    conversation.unavailableClip = clip;
+    events("turn_end", { text: "Question?" });
+    await waitUntil(() => worker.sent.some(({ op }) => op === "say"), "first sentence");
+    await waitUntil(() => conversation.reply?.brainDone, "brain failure");
+    assert.equal(voice.played.length, 1, "notice waits for spoken sentence to finish");
+    const sayId = worker.sent.find(({ op }) => op === "say").id;
+    events("say_done", { id: sayId });
+    assert.equal(conversation.reply.streamEnded, true);
+    voice.player.emit("stateChange", { status: "playing" }, { status: "idle" });
+    assert.equal(voice.played.length, 2);
+    assert.deepEqual(voice.played[1].stream, clip);
+    assert.deepEqual(transcript.rows, [["owner", "Question?"], ["Jester", "First"]]);
+    voice.player.emit("stateChange", { status: "playing" }, { status: "idle" });
+    assert.deepEqual(transcript.rows.at(-1), ["Jester", "I can't reach Luna right now. My voice controls still work."]);
   });
 });
 

@@ -73,8 +73,10 @@ export class Conversation {
       }
     };
     this.onPlayerState = (_oldState, newState) => {
-      if (newState.status === "idle") this.localClipId = null;
-      if (newState.status === "idle" && this.reply?.streamEnded) this.#finishReply();
+      if (newState.status === "idle") {
+        this.#finishLocalClip();
+        if (this.reply?.streamEnded) this.#finishReply();
+      }
     };
   }
 
@@ -100,10 +102,7 @@ export class Conversation {
     this.voice.player?.off("stateChange", this.onPlayerState);
     await this.#abortDraft();
     if (this.reply) this.#stopReply();
-    if (this.localClipId) {
-      this.localClipId = null;
-      this.voice.stopNow();
-    }
+    this.#stopLocalClip();
   }
 
   #event(event) {
@@ -137,10 +136,7 @@ export class Conversation {
   #speechStart() {
     this.ownerSpeechVersion += 1;
     this.#cancelThinking();
-    if (this.localClipId) {
-      this.localClipId = null;
-      this.voice.stopNow();
-    }
+    this.#stopLocalClip();
     if (this.reply) {
       const reply = this.reply;
       const stopStarted = this.now();
@@ -245,7 +241,7 @@ export class Conversation {
         this.reply.brainDone = true;
         if (!this.reply.activeSayId) this.#sayNext();
       } else if (turn.brainFailed && !turn.releasedCount) {
-        this.#playUnavailable(turn);
+        if (!this.#playUnavailable(turn)) this.turn = null;
       } else {
         this.#cancelThinking(turn);
         this.turn = null;
@@ -322,7 +318,9 @@ export class Conversation {
       sttMs: done.turn.sttMs,
       utteranceMs: done.turn.utteranceMs,
     });
-    if (this.turn === done.turn) this.turn = null;
+    if (this.turn === done.turn) {
+      if (!done.turn.brainFailed || !this.#playUnavailable(done.turn)) this.turn = null;
+    }
   }
 
   #stopReply() {
@@ -343,22 +341,37 @@ export class Conversation {
   }
 
   #playUnavailable(turn) {
-    if (this.turn !== turn || !turn.accepted || turn.unavailablePlayed || !this.unavailableClip) return;
+    if (this.turn !== turn || !turn.accepted || turn.unavailablePlayed || !this.unavailableClip) return false;
     turn.unavailablePlayed = true;
     this.#cancelThinking(turn);
     this.turn = null;
     const message = "I can't reach Luna right now. My voice controls still work.";
     const id = `unavailable-${++this.replyNumber}`;
     this.localClipId = id;
+    this.localClipText = message;
     this.voice.play(id, Buffer.from(this.unavailableClip));
-    void this.transcript?.record("Jester", message);
+    return true;
+  }
+
+  #finishLocalClip() {
+    if (!this.localClipId) return;
+    const message = this.localClipText;
+    this.localClipId = null;
+    this.localClipText = null;
+    if (message) void this.transcript?.record("Jester", message);
+  }
+
+  #stopLocalClip() {
+    if (!this.localClipId) return;
+    const heard = heardWords(this.localClipText, this.voice.playedMs(this.localClipId));
+    this.localClipId = null;
+    this.localClipText = null;
+    this.voice.stopNow();
+    if (heard) void this.transcript?.record("Jester", heard);
   }
 
   #voiceDisconnected() {
-    if (this.localClipId) {
-      this.localClipId = null;
-      this.voice.stopNow();
-    }
+    this.#stopLocalClip();
     this.#cancelThinking();
     if (this.reply) this.#stopReply();
     this.worker.dropQueuedAudio?.(this.ownerId, 0);
