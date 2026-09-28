@@ -199,7 +199,6 @@ export class Conversation {
     while (turn.releasedCount < turn.draftSentences.length) {
       const sentence = turn.draftSentences[turn.releasedCount++];
       if (this.reply?.turn === turn) {
-        this.reply.text += ` ${sentence}`;
         this.reply.queue.push(sentence);
         if (!this.reply.activeSayId) this.#sayNext();
       } else {
@@ -264,6 +263,7 @@ export class Conversation {
     if (sentence) {
       const id = `reply-${++this.replyNumber}`;
       this.reply.activeSayId = id;
+      this.reply.text += ` ${sentence}`;
       this.worker.send({ op: "say", id, text: sentence });
     } else if (this.reply.brainDone) {
       this.reply.streamEnded = true;

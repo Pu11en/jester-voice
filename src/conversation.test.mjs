@@ -97,6 +97,7 @@ test("accepted first sentence reaches Kokoro while Luna is still composing later
     releaseThird();
     await tick();
     assert.equal(worker.sent.filter((message) => message.op === "say").length, 2);
+    assert.equal(conversation.reply.text, "First sentence. Second sentence.");
     worker.emit("event", { ev: "say_done", id: says[1].id });
     const third = worker.sent.filter((message) => message.op === "say")[2];
     assert.equal(third.text, "Third sentence.");
