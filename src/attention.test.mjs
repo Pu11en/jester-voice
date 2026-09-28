@@ -28,7 +28,7 @@ test("explicit side talk never refreshes attention, and clear endings re-arm the
   }
   now = FOLLOW_UP_MS;
   assert.equal(attention.engaged, false);
-  for (const text of ["That's all", "Okay, that's all for now, thanks", "Thanks, Jester!", "Jester, goodbye", "Never mind", "We're done"]) {
+  for (const text of ["That's all", "Okay, that's all for now, thanks", "Thanks, Jester!", "Jester, goodbye", "Goodbye, thanks", "Never mind", "We're done"]) {
     attention.accept("Jester");
     assert.equal(attention.accept(text), false, text);
     assert.equal(attention.engaged, false, text);
@@ -36,4 +36,30 @@ test("explicit side talk never refreshes attention, and clear endings re-arm the
   attention.accept("Jester");
   assert.equal(attention.accept("Thanks, can you explain the second part?"), true);
   assert.equal(attention.accept("What does goodbye mean?"), true);
+});
+
+test("named side addresses stay ambient while greeting-led follow-ups refresh attention", () => {
+  let now = 0;
+  const attention = new Attention(() => now);
+  attention.accept("Jester");
+  now = 50_000;
+  for (const text of ["Alex, pass the salt", "alex, pass the salt", "Hey Alex, pass the salt",
+    "Hey, Alex, pass the salt", "Hey Alex can you help", "María, dinner is ready"]) {
+    assert.equal(attention.classify(text), "ambient", text);
+    assert.equal(attention.accept(text), false, text);
+    assert.equal(attention.until, FOLLOW_UP_MS, text);
+  }
+  now = FOLLOW_UP_MS;
+  assert.equal(attention.engaged, false);
+  assert.equal(attention.accept("Hey can you clarify that?"), false, "a greeting alone cannot wake Jester");
+  attention.accept("Jester");
+  for (const text of ["Hey can you clarify that?", "Hey, can you clarify that?",
+    "Hey could you explain?", "Hey what does that mean?", "Hey I have another question",
+    "Okay, explain that again", "Well, what about tomorrow?", "Actually, explain the second part",
+    "Thanks, can you clarify?"]) {
+    now += 1000;
+    assert.equal(attention.classify(text), "conversation", text);
+    assert.equal(attention.accept(text), true, text);
+    assert.equal(attention.until, now + FOLLOW_UP_MS, text);
+  }
 });

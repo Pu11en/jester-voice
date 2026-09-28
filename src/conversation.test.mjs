@@ -548,6 +548,45 @@ test("ambient speech does not extend the window and dormant tags stay out of Lun
   });
 });
 
+test("bare side addresses are transcribed without dispatch or refresh; hey follow-ups reach Luna", async () => {
+  let now = 0;
+  const transcript = { rows: [], record(...row) { this.rows.push(row); } };
+  await withConversation({ dormant: true, transcript, now: () => now,
+    brainAsk: async function* (text) { this.asks.push(text); } }, async ({ events, brain, worker, conversation }) => {
+    events("turn_end", { text: "Jester, hello" });
+    await flush();
+    now = 50_000;
+    events("speech_start");
+    events("pause", { text: "Alex, pass the salt", prob: 0.9 });
+    await flush();
+    assert.deepEqual(brain.asks, ["Jester, hello"], "side speech cannot start a speculative request");
+    events("turn_end", { text: "Alex, pass the salt" });
+    await flush();
+    assert.deepEqual(transcript.rows.at(-1), ["owner", "Alex, pass the salt"]);
+    assert.deepEqual(brain.asks, ["Jester, hello"]);
+    assert.deepEqual(worker.sent, []);
+    now = 60_000;
+    assert.equal(conversation.attention.engaged, false, "side speech cannot extend attention");
+    events("turn_end", { text: "Jester, explain this" });
+    await flush();
+    now = 110_000;
+    events("speech_start");
+    events("pause", { text: "Hey can you clarify that?", prob: 0.9 });
+    await flush();
+    assert.equal(brain.asks.at(-1), "Hey can you clarify that?");
+    assert.equal(conversation.attention.until, 120_000, "a tentative follow-up cannot refresh attention");
+    events("turn_end", { text: "Hey can you clarify that?" });
+    await flush();
+    assert.equal(conversation.attention.until, 170_000, "the accepted follow-up refreshes attention");
+    events("speech_start");
+    events("turn_end", { text: "Hey can you clarify that?" });
+    await flush();
+    assert.deepEqual(brain.asks, ["Jester, hello", "Jester, explain this",
+      "Hey can you clarify that?", "Hey can you clarify that?"]);
+    assert.deepEqual(transcript.rows.at(-1), ["owner", "Hey can you clarify that?"]);
+  });
+});
+
 test("rejected final room speech discards speculative output and cannot play it later", async () => {
   const slow = slowBrain();
   await withConversation({ brainAsk: slow.ask }, async ({ events, brain, worker, conversation }) => {
