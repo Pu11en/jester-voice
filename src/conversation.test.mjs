@@ -345,6 +345,22 @@ test("words received during speculation suppress the cue after acceptance", asyn
   });
 });
 
+test("speech starting immediately after turn_end prevents its pending cue and brain request", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const slow = slowBrain();
+  await withConversation({ brainAsk: slow.ask, now: () => Date.now() }, async ({ events, brain, voice, conversation }) => {
+    conversation.stallClip = Buffer.from([1, 2]);
+    events("turn_end", { text: "Interrupted question?" });
+    events("speech_start");
+    await flush();
+    t.mock.timers.tick(5000);
+    assert.equal(voice.played.length, 0);
+    assert.deepEqual(brain.asks, []);
+    assert.equal(conversation.turn, null);
+    slow.finish();
+  });
+});
+
 for (const action of ["speech_start", "disconnect", "fatal", "close"]) {
   for (const cueStarted of [false, true]) {
     test(`${action} cancels ${cueStarted ? "playing" : "pending"} thinking cue and ignores late output`, async (t) => {

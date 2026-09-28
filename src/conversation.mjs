@@ -53,6 +53,7 @@ export class Conversation {
     this.reply = null;
     this.replyNumber = 0;
     this.turnNumber = 0;
+    this.ownerSpeechVersion = 0;
     this.lastTimings = null;
     this.interrupting = Promise.resolve();
     this.logQueue = Promise.resolve();
@@ -121,6 +122,7 @@ export class Conversation {
   }
 
   #speechStart() {
+    this.ownerSpeechVersion += 1;
     this.#cancelThinking();
     if (this.reply) {
       const reply = this.reply;
@@ -150,7 +152,9 @@ export class Conversation {
 
   async #turnEnd(event) {
     if (!event.text?.trim()) return;
+    const speechVersion = this.ownerSpeechVersion;
     if (await this.presence?.handleOwnerTurn(event.text)) return;
+    if (!this.started || speechVersion !== this.ownerSpeechVersion) return;
     const text = this.turn?.resumed
       ? mergeText(this.turn.carriedText || this.turn.pauseText, event.text)
       : event.text.trim();
