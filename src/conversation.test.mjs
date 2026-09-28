@@ -8,7 +8,7 @@ import { Conversation, heardWords, mergeText } from "./conversation.mjs";
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 10));
 
-function setup({ answers = ["A reply."], presence = null, transcript = null } = {}) {
+function setup({ answers = ["A reply."], brainAsk = null, presence = null, transcript = null } = {}) {
   const worker = new EventEmitter();
   worker.sent = [];
   worker.send = (message) => worker.sent.push(message);
@@ -16,11 +16,11 @@ function setup({ answers = ["A reply."], presence = null, transcript = null } = 
   brain.asks = [];
   brain.context = [];
   brain.interrupts = 0;
-  brain.ask = async function* (text) {
+  brain.ask = brainAsk || (async function* (text) {
     this.asks.push(text);
     const answer = answers.shift() || "Merged reply.";
     yield answer;
-  };
+  });
   brain.interrupt = async () => { brain.interrupts += 1; };
   brain.injectContext = (text) => brain.context.push(text);
   const player = new EventEmitter();
@@ -60,6 +60,69 @@ test("speculative answer stays silent, is discarded on resumed speech, and merge
     assert.equal(brain.asks[1], "Tell me about Luna please.");
     assert.deepEqual(worker.sent.filter((message) => message.op === "say").map((message) => message.text), ["Use the merged thought."]);
     assert.ok(brain.interrupts >= 1);
+  });
+});
+
+test("accepted first sentence reaches Kokoro while Luna is still composing later speech", async () => {
+  let releaseSecond;
+  const secondReady = new Promise((resolve) => { releaseSecond = resolve; });
+  let releaseThird;
+  const thirdReady = new Promise((resolve) => { releaseThird = resolve; });
+  await withConversation({ brainAsk: async function* (text) {
+    this.asks.push(text);
+    yield "First sentence.";
+    await secondReady;
+    yield "Second sentence.";
+    await thirdReady;
+    yield "Third sentence.";
+  } }, async ({ events, worker, voice, brain, conversation }) => {
+    events("pause", { prob: 0.8, text: "Question" });
+    await tick();
+    assert.deepEqual(worker.sent.filter((message) => message.op === "say"), []);
+
+    events("turn_end", { text: "Question?" });
+    await tick();
+    const first = worker.sent.find((message) => message.op === "say");
+    assert.equal(first.text, "First sentence.");
+    assert.deepEqual(brain.asks, ["Question"]);
+    assert.equal(voice.played.length, 1);
+
+    worker.emit("event", { ev: "say_done", id: first.id });
+    assert.equal(conversation.reply.streamEnded, false);
+    releaseSecond();
+    await tick();
+    const says = worker.sent.filter((message) => message.op === "say");
+    assert.deepEqual(says.map((message) => message.text), ["First sentence.", "Second sentence."]);
+    assert.equal(voice.played.length, 1);
+    releaseThird();
+    await tick();
+    assert.equal(worker.sent.filter((message) => message.op === "say").length, 2);
+    worker.emit("event", { ev: "say_done", id: says[1].id });
+    const third = worker.sent.filter((message) => message.op === "say")[2];
+    assert.equal(third.text, "Third sentence.");
+    worker.emit("event", { ev: "say_done", id: third.id });
+    assert.equal(conversation.reply.streamEnded, true);
+  });
+});
+
+test("barge-in discards sentences that arrive after the first streamed sentence", async () => {
+  let releaseLater;
+  const laterReady = new Promise((resolve) => { releaseLater = resolve; });
+  await withConversation({ brainAsk: async function* () {
+    yield "First sentence.";
+    await laterReady;
+    yield "Stale sentence.";
+  } }, async ({ events, worker, voice }) => {
+    events("turn_end", { text: "Question?" });
+    await tick();
+    const first = worker.sent.find((message) => message.op === "say");
+    assert.equal(first.text, "First sentence.");
+    events("speech_start");
+    releaseLater();
+    await tick();
+    assert.equal(voice.stopped, 1);
+    assert.ok(worker.sent.some((message) => message.op === "cancel" && message.id === first.id));
+    assert.deepEqual(worker.sent.filter((message) => message.op === "say").map((message) => message.text), ["First sentence."]);
   });
 });
 

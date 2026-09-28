@@ -133,6 +133,10 @@ export class Conversation {
       if (this.lastTimings) this.lastTimings.bargeInStopMs = bargeStopMs;
       void this.#log({ type: "barge_in", heard, bargeStopMs,
         timings: this.lastTimings ? { ...this.lastTimings } : null });
+      this.turn = null;
+    } else if (this.turn?.accepted) {
+      this.turn = null;
+      this.#interrupt("accepted turn interrupt");
     }
     this.worker.dropQueuedAudio?.(this.ownerId, 24);
     if (this.turn && !this.turn.accepted) {
@@ -190,21 +194,34 @@ export class Conversation {
   }
 
   #releaseDraft(turn) {
-    if (this.turn !== turn || !turn.accepted || !turn.draftDone || turn.released) return;
-    turn.released = true;
-    const text = turn.draftSentences.join(" ").trim();
-    if (!text) {
-      this.turn = null;
-      return;
+    if (this.turn !== turn || !turn.accepted) return;
+    turn.releasedCount ??= 0;
+    while (turn.releasedCount < turn.draftSentences.length) {
+      const sentence = turn.draftSentences[turn.releasedCount++];
+      if (this.reply?.turn === turn) {
+        this.reply.text += ` ${sentence}`;
+        this.reply.queue.push(sentence);
+        if (!this.reply.activeSayId) this.#sayNext();
+      } else {
+        turn.firstAudioAt = null;
+        this.#speak(sentence, turn);
+      }
     }
-    turn.firstAudioAt = null;
-    this.#speak(text, turn);
+    if (turn.draftDone) {
+      if (this.reply?.turn === turn) {
+        this.reply.brainDone = true;
+        if (!this.reply.activeSayId) this.#sayNext();
+      } else {
+        this.turn = null;
+      }
+    }
   }
 
   #speak(text, turn) {
     const id = `reply-${++this.replyNumber}`;
     const stream = new PassThrough();
-    this.reply = { id, stream, text, turn, bytes: 0, streamEnded: false, startedAt: this.now() };
+    this.reply = { id, activeSayId: id, stream, text, queue: [], brainDone: false,
+      turn, bytes: 0, streamEnded: false, startedAt: this.now() };
     this.lastTimings = {
       endOfSpeechToFirstAudioMs: null,
       sttMs: turn.sttMs,
@@ -217,7 +234,7 @@ export class Conversation {
   }
 
   #audioOut(event) {
-    if (!this.reply || event.id !== this.reply.id) return;
+    if (!this.reply || event.id !== this.reply.activeSayId) return;
     const pcm = Buffer.from(event.pcm, "base64");
     if (!this.reply.bytes) {
       this.reply.turn.firstAudioAt = this.now();
@@ -236,9 +253,22 @@ export class Conversation {
   }
 
   #sayDone(event) {
-    if (!this.reply || event.id !== this.reply.id) return;
-    this.reply.streamEnded = true;
-    this.reply.stream.end();
+    if (!this.reply || event.id !== this.reply.activeSayId) return;
+    this.reply.activeSayId = null;
+    this.#sayNext();
+  }
+
+  #sayNext() {
+    if (!this.reply || this.reply.activeSayId) return;
+    const sentence = this.reply.queue.shift();
+    if (sentence) {
+      const id = `reply-${++this.replyNumber}`;
+      this.reply.activeSayId = id;
+      this.worker.send({ op: "say", id, text: sentence });
+    } else if (this.reply.brainDone) {
+      this.reply.streamEnded = true;
+      this.reply.stream.end();
+    }
   }
 
   #finishReply() {
@@ -262,7 +292,7 @@ export class Conversation {
     const reply = this.reply;
     this.reply = null;
     this.voice.stopNow();
-    this.worker.send({ op: "cancel", id: reply.id });
+    if (reply.activeSayId) this.worker.send({ op: "cancel", id: reply.activeSayId });
     reply.stream.destroy();
   }
 
