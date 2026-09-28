@@ -77,7 +77,7 @@ export class Presence extends EventEmitter {
 
   async leave() {
     this.dismissed = true;
-    this.emit("reset");
+    this.emit("reset", "owner_leave");
     clearTimeout(this.recoveryTimer);
     if (this.joining) await this.joining;
     this.voice.disconnect();
@@ -94,7 +94,7 @@ export class Presence extends EventEmitter {
     if (present === this.inPresence) return;
     this.inPresence = present;
     if (!present) {
-      this.emit("reset");
+      this.emit("reset", "owner_departed");
       this.dismissed = false;
       clearTimeout(this.recoveryTimer);
       if (this.joining) await this.joining;

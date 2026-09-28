@@ -681,3 +681,135 @@ test("a resumed draft cannot hide an ending or use its old wake name after a lul
     });
   }
 });
+
+test("just listen cancels current and queued speech while keeping every room turn in the transcript", async () => {
+  let releaseSecond;
+  const secondReady = new Promise((resolve) => { releaseSecond = resolve; });
+  const transcript = { rows: [], record(...row) { this.rows.push(row); } };
+  let leaves = 0;
+  const presence = { async handleOwnerTurn(text) { if (text === "Jester, leave") { leaves++; return true; } return false; } };
+  await withConversation({ dormant: true, transcript, presence,
+    brainAsk: async function* (text) {
+      this.asks.push(text);
+      yield "First sentence.";
+      await secondReady;
+      yield "Queued sentence.";
+    } }, async ({ events, brain, worker, voice, conversation }) => {
+    events("turn_end", { text: "Jester, tell me something" });
+    await flush();
+    const first = worker.sent.find(({ op }) => op === "say");
+    assert.equal(first.text, "First sentence.");
+    events("speech_start");
+    events("pause", { text: "Jester, just", prob: 0.9 });
+    events("pause", { text: "Jester, just listen", prob: 0.9 });
+    await flush();
+    assert.deepEqual(brain.asks, ["Jester, tell me something"]);
+    events("turn_end", { text: "Jester, just listen" });
+    await flush();
+    assert.equal(conversation.mode, "transcript");
+    assert.equal(conversation.attention.engaged, false);
+    assert.equal(conversation.reply, null);
+    assert.ok(worker.sent.some(({ op, id }) => op === "cancel" && id === first.id));
+    releaseSecond();
+    await flush();
+    assert.deepEqual(worker.sent.filter(({ op }) => op === "say").map(({ text }) => text), ["First sentence."]);
+
+    for (const [speaker, text] of [["owner", "Jester, what about tomorrow?"],
+      ["guest", "Jester, talk again"], ["guest", "Zoro, do the work"], ["owner", "Zoro, start working"]]) {
+      events("speech_start", { speaker });
+      events("pause", { speaker, text, prob: 0.9 });
+      events("turn_end", { speaker, text });
+      await flush();
+    }
+    assert.equal(conversation.mode, "transcript");
+    assert.deepEqual(brain.asks, ["Jester, tell me something"]);
+    assert.deepEqual(transcript.rows.slice(-5), [
+      ["owner", "Jester, just listen"], ["owner", "Jester, what about tomorrow?"],
+      ["Guest Name", "Jester, talk again"], ["Guest Name", "Zoro, do the work"],
+      ["owner", "Zoro, start working"],
+    ]);
+    events("turn_end", { text: "Jester, leave" });
+    await flush();
+    assert.equal(leaves, 1, "owner leave remains available in transcript mode");
+    assert.equal(voice.played.length, 1);
+  });
+});
+
+test("talk again restores dormant conversation and owner presence resets transcript mode", async () => {
+  const presence = Object.assign(new EventEmitter(), { async handleOwnerTurn() { return false; } });
+  await withConversation({ dormant: true, presence,
+    brainAsk: async function* (text) { this.asks.push(text); } }, async ({ events, brain, voice, conversation }) => {
+    events("turn_end", { text: "Jester, just listen" });
+    await flush();
+    assert.equal(conversation.mode, "transcript");
+    voice.emit("disconnect");
+    presence.emit("reset"); // a transport reconnect in the same owner visit
+    assert.equal(conversation.mode, "transcript");
+    events("turn_end", { text: "Jester, talk again" });
+    await flush();
+    assert.equal(conversation.mode, "conversation");
+    assert.equal(conversation.attention.engaged, false);
+    events("turn_end", { text: "What did I miss?" });
+    await flush();
+    assert.deepEqual(brain.asks, []);
+    events("turn_end", { text: "Jester, what did I miss?" });
+    await flush();
+    assert.deepEqual(brain.asks, ["Jester, what did I miss?"]);
+
+    events("turn_end", { text: "Jester, just listen" });
+    await flush();
+    assert.equal(conversation.mode, "transcript");
+    presence.emit("reset", "owner_departed");
+    presence.emit("reset"); // new join
+    assert.equal(conversation.mode, "conversation");
+    assert.equal(conversation.attention.engaged, false);
+    events("turn_end", { text: "Unaddressed room talk" });
+    await flush();
+    assert.deepEqual(brain.asks, ["Jester, what did I miss?"]);
+  });
+});
+
+test("a final just-listen command itself stops an active reply and any later sentence", async () => {
+  let releaseLater;
+  const laterReady = new Promise((resolve) => { releaseLater = resolve; });
+  await withConversation({ brainAsk: async function* (text) {
+    this.asks.push(text);
+    yield "First sentence.";
+    await laterReady;
+    yield "Never speak this.";
+  } }, async ({ events, worker, voice, brain, conversation }) => {
+    events("turn_end", { text: "Tell me something" });
+    await flush();
+    const first = worker.sent.find(({ op }) => op === "say");
+    assert.ok(first);
+    // The real worker emits speech_start first; this also protects the control
+    // if the final transcript arrives without that preliminary event.
+    events("turn_end", { text: "Jester, just listen" });
+    await flush();
+    assert.equal(conversation.mode, "transcript");
+    assert.equal(conversation.reply, null);
+    assert.equal(voice.stopped, 1);
+    assert.ok(worker.sent.some(({ op, id }) => op === "cancel" && id === first.id));
+    releaseLater();
+    await flush();
+    assert.deepEqual(worker.sent.filter(({ op }) => op === "say").map(({ text }) => text), ["First sentence."]);
+    assert.deepEqual(brain.asks, ["Tell me something"]);
+  });
+});
+
+test("tentative mode commands stay local even during an engaged exchange", async () => {
+  await withConversation({ brainAsk: async function* (text) { this.asks.push(text); } }, async ({ events, brain, worker, conversation }) => {
+    events("pause", { text: "Jester, just", prob: 0.9 });
+    await flush();
+    assert.deepEqual(brain.asks, []);
+    events("turn_end", { text: "Jester, just listen" });
+    await flush();
+    assert.equal(conversation.mode, "transcript");
+    events("pause", { text: "Jester, talk aga", prob: 0.9 });
+    events("turn_end", { text: "Jester, talk again" });
+    await flush();
+    assert.deepEqual(brain.asks, []);
+    assert.deepEqual(worker.sent.filter(({ op }) => op === "say"), []);
+    assert.equal(conversation.mode, "conversation");
+  });
+});

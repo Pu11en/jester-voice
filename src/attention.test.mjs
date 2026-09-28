@@ -1,6 +1,23 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { Attention, FOLLOW_UP_MS } from "./attention.mjs";
+import { Attention, FOLLOW_UP_MS, modeCommand, possibleModeCommand } from "./attention.mjs";
+
+test("mode commands require a complete direct Jester address", () => {
+  for (const text of ["Jester, just listen", "Hey, Jester! Just listen.", "jester just listen!"]) {
+    assert.equal(modeCommand(text), "transcript", text);
+  }
+  for (const text of ["Jester, talk again", "Hey Jester, talk again!"]) {
+    assert.equal(modeCommand(text), "conversation", text);
+  }
+  for (const text of ["just listen", "talk again", "I told Jester to just listen",
+    "Jester, just listen for a minute", "Jester, talk again after lunch", "Jester, leave"]) {
+    assert.equal(modeCommand(text), null, text);
+  }
+  for (const text of ["Jester", "Jester, just", "Jester, just lis", "Jester, talk aga"]) {
+    assert.equal(possibleModeCommand(text), true, text);
+  }
+  assert.equal(possibleModeCommand("Jester, just explain"), false);
+});
 
 test("only a direct Jester address wakes, with a strict 60-second follow-up boundary", () => {
   let now = 0;

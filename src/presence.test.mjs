@@ -120,7 +120,8 @@ test("rejoins after voice transport failure only while the owner remains present
 test("owner arrival, departure and manual leave/rejoin reset conversation attention", async () => {
   const { client, presence } = setup({ channelId: "room" });
   let resets = 0;
-  presence.on("reset", () => { resets++; });
+  const reasons = [];
+  presence.on("reset", (reason) => { resets++; reasons.push(reason); });
   await presence.start();
   assert.equal(resets, 1);
   await presence.leave();
@@ -134,5 +135,6 @@ test("owner arrival, departure and manual leave/rejoin reset conversation attent
   client.emit("voiceStateUpdate", {}, { id: "owner", guild: { id: "guild" }, channelId: "room" });
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(resets, 5);
+  assert.deepEqual(reasons, [undefined, "owner_leave", undefined, "owner_departed", undefined]);
   presence.stop();
 });

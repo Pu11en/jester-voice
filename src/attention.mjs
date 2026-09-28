@@ -4,6 +4,8 @@ const ADDRESS = /^(?:(?:hey|hi|hello|okay|ok|yo)\s*[,!.]?\s+)?jester\b[\s,!.:;-]
 const ENDING = /^(?:(?:okay|ok|thanks|thank you)[,\s]+)*(?:that['’]?s all(?: for now)?|we['’]?re done|goodbye|bye(?: for now)?|never mind|nevermind|stop talking)(?:[,\s]+(?:thanks|thank you|jester))*[.!?]*$/i;
 const THANKS = /^(?:thanks|thank you)(?:[,\s]+jester)?[.!?]*$/i;
 const LEAVE = /^(?:leave|disconnect)[.!?]*$/i;
+const JUST_LISTEN = /^just listen[.!?]*$/i;
+const TALK_AGAIN = /^talk again[.!?]*$/i;
 const SIDE_TALK = /^(?:(?:everyone|everybody|guys|folks)\b|(?:i(?:['’]m| am)\s+talking\s+to|(?:this|that)\s+was(?:n['’]t| not)\s+for\s+you)\b)/i;
 const GREETING = /^(?:hey|hi|hello|yo)\b[\s,!.]*/i;
 // A greeting alone isn't a side address: "Hey can you ..." is a follow-up.
@@ -29,6 +31,24 @@ function isSideTalk(text) {
   // dormant tags are still rejected before this check, and no work is dispatched here.
   if (!greeting && word === "zoro") return false;
   return !FOLLOW_UP_START.has(word);
+}
+
+/** Mode commands require a direct address and a complete owner turn. */
+export function modeCommand(text) {
+  const trimmed = String(text || "").trim();
+  if (!ADDRESS.test(trimmed)) return null;
+  const body = trimmed.replace(ADDRESS, "").trim();
+  if (JUST_LISTEN.test(body)) return "transcript";
+  if (TALK_AGAIN.test(body)) return "conversation";
+  return null;
+}
+
+/** Keep incomplete mode commands out of speculative Luna requests. */
+export function possibleModeCommand(text) {
+  const trimmed = String(text || "").trim();
+  if (!ADDRESS.test(trimmed)) return false;
+  const body = trimmed.replace(ADDRESS, "").trim().replace(/[.!?]+$/, "").toLowerCase();
+  return "just listen".startsWith(body) || "talk again".startsWith(body);
 }
 
 /** Local owner-only gate. Transcription happens independently of this state. */
