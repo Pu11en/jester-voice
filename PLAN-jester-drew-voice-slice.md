@@ -8,7 +8,7 @@ Goal: Fix the existing voice loop so Drew can address Jester naturally, continue
 
 Use one fresh safe repository copy per checkbox. Offline checks use a fake brain and fake Discord voice; they do not call Luna, enter Discord, restart the live service, or touch EBI. Integrate only checked local changes. This slice is ready to start now and does not depend on later session-control decisions.
 
-- [ ] Stream the first completed Luna sentence to Kokoro after Drew's turn is accepted; keep speculative speech silent during a pause, then stream later sentences as they arrive. A fake slow brain proves first audio can start before the full answer exists. Check: bash scripts/check.sh
+- [x] Stream the first completed Luna sentence to Kokoro after Drew's turn is accepted; keep speculative speech silent during a pause, then stream later sentences as they arrive. A fake slow brain proves first audio can start before the full answer exists. Check: bash scripts/check.sh
 - [ ] Play the cached thinking cue only after an accepted turn has waited at least 2.5 seconds for a brain word. A tentative pause, interruption, or already-spoken cue must not trigger another cue. Check: bash scripts/check.sh
 - [ ] Tell Drew briefly when Codex/Luna is unavailable, using a local cached audio response, while deterministic leave/privacy controls still work. No paid API or other model fallback. Check: bash scripts/check.sh
 - [ ] Add a Drew-only attention state: on join or after a lull, ordinary room speech is transcribed but never sent to Luna; `Jester` engages it, Drew's follow-ups need no repeated name, and ambient speech does not keep the exchange alive. After a lull or clear ending, require `Jester` again. A dormant `Zoro, ...` never dispatches work. Check: bash scripts/check.sh
