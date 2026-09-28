@@ -5,10 +5,11 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import test from "node:test";
 import { Conversation, heardWords, mergeText } from "./conversation.mjs";
+import { createVoice } from "./voice.mjs";
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 10));
 
-function setup({ answers = ["A reply."], brainAsk = null, presence = null, transcript = null } = {}) {
+function setup({ answers = ["A reply."], brainAsk = null, presence = null, transcript = null, voice: suppliedVoice = null } = {}) {
   const worker = new EventEmitter();
   worker.sent = [];
   worker.send = (message) => worker.sent.push(message);
@@ -24,7 +25,7 @@ function setup({ answers = ["A reply."], brainAsk = null, presence = null, trans
   brain.interrupt = async () => { brain.interrupts += 1; };
   brain.injectContext = (text) => brain.context.push(text);
   const player = new EventEmitter();
-  const voice = Object.assign(new EventEmitter(), {
+  const voice = suppliedVoice || Object.assign(new EventEmitter(), {
     player,
     played: [],
     stopped: 0,
@@ -36,6 +37,20 @@ function setup({ answers = ["A reply."], brainAsk = null, presence = null, trans
   worker.dropQueuedAudio = (speaker, keep) => { worker.dropped = [speaker, keep]; };
   const events = (ev, payload = {}) => worker.emit("event", { ev, speaker: "owner", ...payload });
   return { worker, brain, voice, events, presence, transcript };
+}
+
+async function waitUntil(predicate, label) {
+  const deadline = Date.now() + 1_500;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${label}`);
+    await tick();
+  }
+}
+
+function speechPcm(sample) {
+  const pcm = Buffer.alloc(3_840 * 5); // Five 20 ms stereo PCM frames.
+  for (let offset = 0; offset < pcm.length; offset += 2) pcm.writeInt16LE(sample, offset);
+  return pcm.toString("base64");
 }
 
 async function withConversation(options, fn) {
@@ -104,6 +119,56 @@ test("accepted first sentence reaches Kokoro while Luna is still composing later
     worker.emit("event", { ev: "say_done", id: third.id });
     assert.equal(conversation.reply.streamEnded, true);
   });
+});
+
+test("real Discord player audibly resumes after a slow gap between streamed sentences", async () => {
+  const packets = [];
+  const voice = createVoice({
+    config: { guildId: "guild", voiceChannelId: "room", token: "unused" },
+    client: { users: { cache: new Map() }, guilds: { cache: new Map() } },
+  });
+  const subscription = voice.player.subscribe({
+    state: { status: "ready" },
+    prepareAudioPacket(packet) { packets.push(Buffer.from(packet)); },
+    dispatchAudio() {},
+    setSpeaking() {},
+  });
+  let releaseSecond;
+  const secondReady = new Promise((resolve) => { releaseSecond = resolve; });
+  let brainFinished = false;
+  try {
+    await withConversation({ voice, brainAsk: async function* () {
+      yield "First sentence.";
+      await secondReady;
+      yield "Second sentence.";
+      brainFinished = true;
+    } }, async ({ events, worker }) => {
+      events("turn_end", { text: "Question?" });
+      await waitUntil(() => worker.sent.some((message) => message.op === "say"), "first say");
+      const first = worker.sent.find((message) => message.op === "say");
+      worker.emit("event", { ev: "audio_out", id: first.id, pcm: speechPcm(3_000) });
+      await waitUntil(() => packets.some((packet) => packet.length > 3), "first audible packet");
+      assert.equal(brainFinished, false, "first audio plays before Luna completes");
+      worker.emit("event", { ev: "say_done", id: first.id });
+
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      assert.notEqual(voice.player.state.status, "idle", "player survives a gap longer than five missed frames");
+      assert.ok(voice.playedMs(first.id) < 250, "gap silence does not count as words heard");
+      const audibleBeforeSecond = packets.filter((packet) => packet.length > 3).length;
+
+      releaseSecond();
+      await waitUntil(() => worker.sent.filter((message) => message.op === "say").length === 2, "second say");
+      const second = worker.sent.filter((message) => message.op === "say")[1];
+      worker.emit("event", { ev: "audio_out", id: second.id, pcm: speechPcm(-3_000) });
+      await waitUntil(() => packets.filter((packet) => packet.length > 3).length > audibleBeforeSecond, "second audible packet");
+      worker.emit("event", { ev: "say_done", id: second.id });
+      await waitUntil(() => voice.player.state.status === "idle", "completed playback");
+    });
+  } finally {
+    releaseSecond();
+    voice.stopNow();
+    voice.player.unsubscribe(subscription);
+  }
 });
 
 test("barge-in discards sentences that arrive after the first streamed sentence", async () => {
