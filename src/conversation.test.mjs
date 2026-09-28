@@ -58,6 +58,9 @@ async function withConversation(options, fn) {
   const parts = setup(options);
   const conversation = new Conversation({ ...parts, now: options.now, ownerId: "owner", logFile: join(dir, "turns.jsonl") });
   conversation.start();
+  // Existing playback/timing tests exercise an already engaged exchange.
+  // Attention regressions below use dormant: true and wake through worker events.
+  if (!options.dormant) conversation.attention.accept("Jester");
   try { await fn({ ...parts, conversation, logPath: join(dir, "turns.jsonl") }); }
   finally { await conversation.close(); await rm(dir, { recursive: true, force: true }); }
 }
@@ -488,4 +491,154 @@ test("a brain turn that ends without words cannot leave a thinking cue pending",
     assert.equal(voice.played.length, 0);
     assert.equal(conversation.turn, null);
   });
+});
+
+test("dormant room speech and guest wake words are transcribed without any brain or audio request", async () => {
+  const transcript = { rows: [], record(...row) { this.rows.push(row); } };
+  await withConversation({ dormant: true, transcript }, async ({ events, worker, brain, voice, conversation }) => {
+    for (const [speaker, text] of [["owner", "Dinner is ready"], ["owner", "Zoro, start the job"], ["guest", "Jester, tell me about Drew's work"]]) {
+      events("speech_start", { speaker });
+      events("pause", { speaker, text, prob: 0.9 });
+      events("turn_end", { speaker, text });
+      await flush();
+    }
+    assert.equal(transcript.rows.length, 3);
+    assert.deepEqual(brain.asks, []);
+    assert.deepEqual(worker.sent, []);
+    assert.deepEqual(voice.played, []);
+    assert.equal(conversation.attention.engaged, false);
+    events("pause", { text: "Jester, can you help", prob: 0.9 });
+    await flush();
+    assert.deepEqual(brain.asks, [], "a tentative wake waits for turn acceptance");
+    events("turn_end", { text: "Hey Jester, can you help?" });
+    await flush();
+    assert.deepEqual(brain.asks, ["Hey Jester, can you help?"]);
+    events("speech_start");
+    events("turn_end", { text: "And what about tomorrow?" });
+    await flush();
+    assert.equal(brain.asks.at(-1), "And what about tomorrow?");
+  });
+});
+
+test("ambient speech does not extend the window and dormant tags stay out of Luna", async () => {
+  let now = 0;
+  await withConversation({ dormant: true, now: () => now, brainAsk: async function* (text) { this.asks.push(text); } }, async ({ events, brain, conversation }) => {
+    events("turn_end", { text: "Jester, hello" });
+    await flush();
+    now = 40_000;
+    events("pause", { text: "Hey Alex, dinner is ready", prob: 0.9 });
+    events("turn_end", { text: "Hey Alex, dinner is ready" });
+    await flush();
+    now = 59_999;
+    events("turn_end", { speaker: "guest", text: "Jester, answer me" });
+    await flush();
+    assert.equal(conversation.attention.engaged, true);
+    now = 60_000;
+    events("pause", { text: "Zoro, start working", prob: 0.9 });
+    events("turn_end", { text: "Zoro, start working" });
+    await flush();
+    assert.deepEqual(brain.asks, ["Jester, hello"]);
+    events("turn_end", { text: "Jester, explain it" });
+    await flush();
+    events("turn_end", { text: "That's all, thanks" });
+    await flush();
+    events("turn_end", { text: "A room comment" });
+    await flush();
+    assert.deepEqual(brain.asks, ["Jester, hello", "Jester, explain it"]);
+  });
+});
+
+test("rejected final room speech discards speculative output and cannot play it later", async () => {
+  const slow = slowBrain();
+  await withConversation({ brainAsk: slow.ask }, async ({ events, brain, worker, conversation }) => {
+    events("pause", { prob: 0.9, text: "Can you help" });
+    await flush();
+    events("turn_end", { text: "Hey Alex, can you help me?" });
+    await flush();
+    slow.finish();
+    await flush();
+    assert.equal(brain.interrupts, 1);
+    assert.equal(conversation.turn, null);
+    assert.equal(worker.sent.some(({ op }) => op === "say"), false);
+  });
+});
+
+test("a tentative follow-up cannot extend attention beyond a lull", async () => {
+  let now = 0;
+  await withConversation({ now: () => now }, async ({ events, worker, conversation }) => {
+    now = 59_999;
+    events("pause", { prob: 0.9, text: "Maybe" });
+    await flush();
+    now = 60_000;
+    events("turn_end", { text: "Maybe" });
+    await flush();
+    assert.equal(conversation.turn, null);
+    assert.equal(conversation.attention.engaged, false);
+    assert.equal(worker.sent.some(({ op }) => op === "say"), false);
+  });
+});
+
+test("finishing a long answer gives Drew a fresh follow-up window", async () => {
+  let now = 0;
+  await withConversation({ dormant: true, now: () => now }, async ({ events, voice, worker, brain }) => {
+    events("turn_end", { text: "Jester, explain this" });
+    await flush();
+    now = 90_000;
+    events("say_done", { id: worker.sent.find(({ op }) => op === "say").id });
+    voice.player.emit("stateChange", { status: "playing" }, { status: "idle" });
+    now += 59_999;
+    events("turn_end", { text: "And the second part?" });
+    await flush();
+    assert.deepEqual(brain.asks, ["Jester, explain this", "And the second part?"]);
+  });
+});
+
+test("presence resets and transport disconnects re-arm attention and invalidate pending wakes", async () => {
+  for (const reset of ["presence", "transport"]) {
+    const presence = Object.assign(new EventEmitter(), { async handleOwnerTurn() { return false; } });
+    await withConversation({ presence }, async ({ events, voice, brain, conversation }) => {
+      events("turn_end", { text: "Jester, explain this" });
+      if (reset === "presence") presence.emit("reset");
+      else voice.emit("disconnect");
+      await flush();
+      events("turn_end", { text: "A new room comment" });
+      await flush();
+      assert.deepEqual(brain.asks, []);
+      assert.equal(conversation.attention.engaged, false);
+    });
+  }
+});
+
+test("dormant owner leave works and a tentative leave never reaches Luna", async () => {
+  let leaves = 0;
+  const presence = { async handleOwnerTurn(text) { if (text === "Jester, leave") { leaves++; return true; } return false; } };
+  await withConversation({ dormant: true, presence }, async ({ events, brain, conversation }) => {
+    events("turn_end", { text: "Jester, leave" });
+    await flush();
+    conversation.attention.accept("Jester");
+    events("pause", { text: "Jester, leave", prob: 0.9 });
+    await flush();
+    events("turn_end", { text: "Jester, leave" });
+    await flush();
+    assert.equal(leaves, 2);
+    assert.deepEqual(brain.asks, []);
+    assert.equal(conversation.attention.engaged, false);
+  });
+});
+
+test("a resumed draft cannot hide an ending or use its old wake name after a lull", async () => {
+  for (const text of ["That's all", "Hey Alex can you help", "Ordinary room talk"]) {
+    let now = 0;
+    await withConversation({ now: () => now }, async ({ events, brain, worker, conversation }) => {
+      events("pause", { prob: 0.9, text: "Jester, maybe" });
+      await flush();
+      events("speech_start");
+      if (text === "Ordinary room talk") now = 60_000;
+      events("turn_end", { text });
+      await flush();
+      assert.deepEqual(brain.asks, ["Jester, maybe"]);
+      assert.equal(conversation.turn, null);
+      assert.equal(worker.sent.some(({ op }) => op === "say"), false);
+    });
+  }
 });

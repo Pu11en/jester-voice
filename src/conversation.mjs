@@ -3,6 +3,7 @@ import { dirname } from "node:path";
 import { PassThrough } from "node:stream";
 import { performance } from "node:perf_hooks";
 import { appendBounded } from "./bounded-log.mjs";
+import { Attention } from "./attention.mjs";
 
 const MAX_PENDING_TTS_BYTES = 8 * 1024 * 1024;
 const MAX_TURN_LOG_BYTES = 10 * 1024 * 1024;
@@ -49,6 +50,7 @@ export class Conversation {
     this.unavailableClip = unavailableClip;
     this.logFile = logFile;
     this.now = now;
+    this.attention = new Attention(now);
     this.logger = logger;
     this.started = false;
     this.turn = null;
@@ -83,9 +85,11 @@ export class Conversation {
   start() {
     if (this.started) return;
     this.started = true;
+    this.attention.reset();
     this.worker.on("event", this.onEvent);
     this.worker.on("fatal", this.onWorkerFatal);
     this.voice.on?.("disconnect", this.onVoiceDisconnect);
+    this.presence?.on?.("reset", this.onVoiceDisconnect);
     this.brain.on("firstWord", this.onBrainFirstWord);
     this.brain.on("fatal", this.onBrainFatal);
     this.voice.player?.on("stateChange", this.onPlayerState);
@@ -94,9 +98,12 @@ export class Conversation {
   async close() {
     if (!this.started) return;
     this.started = false;
+    this.attention.reset();
+    this.ownerSpeechVersion += 1;
     this.worker.off("event", this.onEvent);
     this.worker.off("fatal", this.onWorkerFatal);
     this.voice.off?.("disconnect", this.onVoiceDisconnect);
+    this.presence?.off?.("reset", this.onVoiceDisconnect);
     this.brain.off("firstWord", this.onBrainFirstWord);
     this.brain.off("fatal", this.onBrainFatal);
     this.voice.player?.off("stateChange", this.onPlayerState);
@@ -119,6 +126,9 @@ export class Conversation {
 
   #pause(event) {
     if (this.turn || !(event.prob > 0.3) || !event.text?.trim()) return;
+    // Waking requires a completed owner turn; a tentative name must not open
+    // the gate, send room speech to Luna, or bypass deterministic controls.
+    if (!this.attention.engaged || this.attention.classify(event.text) !== "conversation") return;
     this.turn = {
       pauseText: event.text.trim(),
       resumed: false,
@@ -166,8 +176,20 @@ export class Conversation {
   async #turnEnd(event) {
     if (!event.text?.trim()) return;
     const speechVersion = this.ownerSpeechVersion;
-    if (await this.presence?.handleOwnerTurn(event.text)) return;
+    if (await this.presence?.handleOwnerTurn(event.text)) {
+      this.attention.reset();
+      await this.#abortDraft();
+      return;
+    }
     if (!this.started || speechVersion !== this.ownerSpeechVersion) return;
+    // Classify the final utterance itself: carried draft words must not hide an
+    // ending/side address or reuse an old wake name after the window expires.
+    if (!this.attention.accept(event.text)) {
+      if (this.reply) this.#stopReply();
+      this.#stopLocalClip();
+      await this.#abortDraft();
+      return;
+    }
     const text = this.turn?.resumed
       ? mergeText(this.turn.carriedText || this.turn.pauseText, event.text)
       : event.text.trim();
@@ -319,6 +341,8 @@ export class Conversation {
       utteranceMs: done.turn.utteranceMs,
     });
     if (this.turn === done.turn) {
+      // Give Drew a full follow-up window after even a long spoken answer.
+      this.attention.refresh();
       if (!done.turn.brainFailed || !this.#playUnavailable(done.turn)) this.turn = null;
     }
   }
@@ -371,6 +395,8 @@ export class Conversation {
   }
 
   #voiceDisconnected() {
+    this.attention.reset();
+    this.ownerSpeechVersion += 1;
     this.#stopLocalClip();
     this.#cancelThinking();
     if (this.reply) this.#stopReply();
@@ -421,8 +447,12 @@ export class Conversation {
 
   async #abortDraft() {
     this.#cancelThinking();
-    if (this.turn && !this.turn.accepted) await this.brain.interrupt().catch(() => {});
+    const turn = this.turn;
     this.turn = null;
+    if (turn) {
+      this.#interrupt("discard turn");
+      await this.interrupting;
+    }
   }
 
   async #log(entry) {
