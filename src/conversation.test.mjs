@@ -56,7 +56,7 @@ function speechPcm(sample) {
 async function withConversation(options, fn) {
   const dir = await mkdtemp(join(tmpdir(), "jester-conversation-"));
   const parts = setup(options);
-  const conversation = new Conversation({ ...parts, ownerId: "owner", logFile: join(dir, "turns.jsonl") });
+  const conversation = new Conversation({ ...parts, now: options.now, ownerId: "owner", logFile: join(dir, "turns.jsonl") });
   conversation.start();
   try { await fn({ ...parts, conversation, logPath: join(dir, "turns.jsonl") }); }
   finally { await conversation.close(); await rm(dir, { recursive: true, force: true }); }
@@ -209,12 +209,10 @@ test("barge-in stops audio, cancels Kokoro, interrupts Luna, and records only es
   });
 });
 
-test("stall cue plays the cached clip and turn metrics are logged", async () => {
+test("turn metrics are logged", async () => {
   await withConversation({ answers: ["A reply."] }, async ({ events, brain, voice, conversation, worker, logPath }) => {
     conversation.stallClip = Buffer.from([1, 2, 3, 4]);
     events("pause", { prob: 0.8, text: "Question" });
-    brain.emit("thinking", { speaker: "owner" });
-    assert.deepEqual(voice.played[0].stream, Buffer.from([1, 2, 3, 4]));
     events("turn_end", { text: "Question", ms: { utterance: 400 } });
     await tick();
     const say = worker.sent.find((message) => message.op === "say");
@@ -269,5 +267,140 @@ test("voice disconnect drops stale input, resets worker speech state, and aborts
     assert.equal(conversation.reply, null);
     assert.deepEqual(worker.dropped, ["owner", 0]);
     assert.ok(worker.sent.some((message) => message.op === "reset" && message.speaker === "owner"));
+  });
+});
+
+// Advance real production deadlines without sleeping or using any live providers.
+const flush = () => new Promise((resolve) => setImmediate(resolve));
+function slowBrain() {
+  let finish;
+  const ready = new Promise((resolve) => { finish = resolve; });
+  return {
+    finish,
+    async *ask(text, options) {
+      this.asks.push({ text, ...options });
+      await ready;
+      yield "The answer.";
+    },
+  };
+}
+
+test("thinking cue waits 2500 ms after acceptance, ignores pause stalls, and plays only once", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const slow = slowBrain();
+  await withConversation({ brainAsk: slow.ask, now: () => Date.now() }, async ({ events, brain, voice, worker, conversation }) => {
+    conversation.stallClip = Buffer.from([1, 2, 3, 4]);
+    events("pause", { prob: 0.8, text: "Question" });
+    await flush();
+    t.mock.timers.tick(5000);
+    brain.emit("thinking", { speaker: "owner" });
+    assert.equal(voice.played.length, 0, "tentative pause stays silent");
+    events("turn_end", { text: "Question?" });
+    await flush();
+    t.mock.timers.tick(2499);
+    assert.equal(voice.played.length, 0, "speculation time cannot shorten the wait");
+    t.mock.timers.tick(1);
+    assert.deepEqual(voice.played.map(({ stream }) => stream), [conversation.stallClip]);
+    assert.equal(worker.sent.length, 0, "cached PCM needs no synthesis");
+    brain.emit("thinking", { speaker: "owner" });
+    t.mock.timers.tick(10000);
+    assert.equal(voice.played.length, 1, "one cue per accepted turn");
+    slow.finish();
+    await flush();
+    assert.equal(voice.stopped, 1, "answer replaces the cue");
+    assert.equal(worker.sent.find((message) => message.op === "say").text, "The answer.");
+  });
+});
+
+test("a first word before a complete sentence suppresses the thinking cue", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const slow = slowBrain();
+  await withConversation({ brainAsk: slow.ask, now: () => Date.now() }, async ({ events, brain, voice, conversation }) => {
+    conversation.stallClip = Buffer.from([1, 2]);
+    events("turn_end", { text: "Question?" });
+    await flush();
+    t.mock.timers.tick(2000);
+    brain.emit("firstWord", brain.asks[0]);
+    t.mock.timers.tick(5000);
+    assert.equal(voice.played.length, 0);
+    slow.finish();
+    await flush();
+  });
+});
+
+test("words received during speculation suppress the cue after acceptance", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const slow = slowBrain();
+  await withConversation({ brainAsk: slow.ask, now: () => Date.now() }, async ({ events, brain, voice, conversation }) => {
+    conversation.stallClip = Buffer.from([1, 2]);
+    events("pause", { prob: 0.8, text: "Question" });
+    await flush();
+    brain.emit("firstWord", brain.asks[0]);
+    events("turn_end", { text: "Question?" });
+    await flush();
+    t.mock.timers.tick(5000);
+    assert.equal(voice.played.length, 0);
+    slow.finish();
+    await flush();
+  });
+});
+
+for (const action of ["speech_start", "disconnect", "fatal", "close"]) {
+  for (const cueStarted of [false, true]) {
+    test(`${action} cancels ${cueStarted ? "playing" : "pending"} thinking cue and ignores late output`, async (t) => {
+      t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+      const slow = slowBrain();
+      await withConversation({ brainAsk: slow.ask, now: () => Date.now() }, async ({ events, brain, voice, worker, conversation }) => {
+        conversation.stallClip = Buffer.from([1, 2]);
+        events("turn_end", { text: "Question?" });
+        await flush();
+        t.mock.timers.tick(cueStarted ? 2500 : 2499);
+        if (action === "speech_start") events("speech_start");
+        else if (action === "disconnect") voice.emit("disconnect");
+        else if (action === "fatal") worker.emit("fatal", new Error("offline test failure"));
+        else await conversation.close();
+        t.mock.timers.tick(10000);
+        brain.emit("thinking", { speaker: "owner" });
+        slow.finish();
+        await flush();
+        assert.equal(voice.played.length, cueStarted ? 1 : 0);
+        assert.equal(voice.stopped, cueStarted ? 1 : 0);
+        assert.equal(worker.sent.some((message) => message.op === "say"), false);
+      });
+    });
+  }
+}
+
+test("an interrupted request cannot suppress or trigger a replacement turn's cue", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  const slow = slowBrain();
+  await withConversation({ brainAsk: slow.ask, now: () => Date.now() }, async ({ events, brain, voice, conversation }) => {
+    conversation.stallClip = Buffer.from([1, 2]);
+    events("pause", { prob: 0.8, text: "First" });
+    await flush();
+    events("speech_start");
+    events("turn_end", { text: "Second" });
+    await flush();
+    brain.emit("firstWord", brain.asks[0]);
+    brain.emit("thinking", { speaker: "owner" });
+    t.mock.timers.tick(2499);
+    assert.equal(voice.played.length, 0);
+    t.mock.timers.tick(1);
+    assert.equal(voice.played.length, 1);
+    assert.equal(conversation.turn.brainFirstWordAt, null);
+    slow.finish();
+    await flush();
+  });
+});
+
+test("a brain turn that ends without words cannot leave a thinking cue pending", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  await withConversation({ brainAsk: async function* () {}, now: () => Date.now() }, async ({ events, voice, conversation }) => {
+    conversation.stallClip = Buffer.from([1, 2]);
+    events("turn_end", { text: "Question?" });
+    await flush();
+    t.mock.timers.tick(5000);
+    assert.equal(voice.played.length, 0);
+    assert.equal(conversation.turn, null);
   });
 });

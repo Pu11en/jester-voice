@@ -6,6 +6,7 @@ import { appendBounded } from "./bounded-log.mjs";
 
 const MAX_PENDING_TTS_BYTES = 8 * 1024 * 1024;
 const MAX_TURN_LOG_BYTES = 10 * 1024 * 1024;
+const THINKING_DELAY_MS = 2_500;
 
 const heardWords = (text, playedMs) => {
   const words = text.trim().split(/\s+/).filter(Boolean);
@@ -51,16 +52,17 @@ export class Conversation {
     this.turn = null;
     this.reply = null;
     this.replyNumber = 0;
+    this.turnNumber = 0;
     this.lastTimings = null;
     this.interrupting = Promise.resolve();
     this.logQueue = Promise.resolve();
     this.onEvent = (event) => this.#event(event);
     this.onWorkerFatal = (error) => this.#workerFailed(error);
     this.onVoiceDisconnect = () => this.#voiceDisconnected();
-    this.onBrainThinking = (event) => this.#thinking(event);
     this.onBrainFirstWord = (event) => {
-      if (this.turn && (!event.speaker || event.speaker === this.ownerId)) {
+      if (this.turn && event.requestId === this.turn.requestId && !this.turn.resumed) {
         this.turn.brainFirstWordAt ??= this.now();
+        this.#clearThinkingTimer(this.turn);
       }
     };
     this.onPlayerState = (_oldState, newState) => {
@@ -74,7 +76,6 @@ export class Conversation {
     this.worker.on("event", this.onEvent);
     this.worker.on("fatal", this.onWorkerFatal);
     this.voice.on?.("disconnect", this.onVoiceDisconnect);
-    this.brain.on("thinking", this.onBrainThinking);
     this.brain.on("firstWord", this.onBrainFirstWord);
     this.voice.player?.on("stateChange", this.onPlayerState);
   }
@@ -85,7 +86,6 @@ export class Conversation {
     this.worker.off("event", this.onEvent);
     this.worker.off("fatal", this.onWorkerFatal);
     this.voice.off?.("disconnect", this.onVoiceDisconnect);
-    this.brain.off("thinking", this.onBrainThinking);
     this.brain.off("firstWord", this.onBrainFirstWord);
     this.voice.player?.off("stateChange", this.onPlayerState);
     await this.#abortDraft();
@@ -121,6 +121,7 @@ export class Conversation {
   }
 
   #speechStart() {
+    this.#cancelThinking();
     if (this.reply) {
       const reply = this.reply;
       const stopStarted = this.now();
@@ -158,9 +159,11 @@ export class Conversation {
       this.turn.finalText = text;
       this.turn.endAt = this.now();
       this.turn.utteranceMs = event.ms?.utterance ?? null;
+      this.#scheduleThinking(this.turn);
       this.#releaseDraft(this.turn);
     } else {
       const previous = this.turn;
+      this.#cancelThinking();
       this.turn = {
         finalText: text,
         accepted: true,
@@ -172,16 +175,22 @@ export class Conversation {
         draftDone: false,
         draftSentences: [],
       };
+      this.#scheduleThinking(this.turn);
       this.#runDraft(this.turn, text);
     }
   }
 
   async #runDraft(turn, text) {
+    turn.requestId = `voice-turn-${++this.turnNumber}`;
     try {
       await this.interrupting;
       if (this.turn !== turn || turn.resumed) return;
-      for await (const sentence of this.brain.ask(text, { speaker: this.ownerId })) {
+      for await (const sentence of this.brain.ask(text, { speaker: this.ownerId, requestId: turn.requestId })) {
         if (this.turn !== turn || turn.resumed) return;
+        // A completed sentence also proves words arrived, even for a brain adapter
+        // that does not emit firstWord events.
+        turn.brainFirstWordAt ??= this.now();
+        this.#clearThinkingTimer(turn);
         turn.draftSentences.push(sentence);
         if (turn.accepted) this.#releaseDraft(turn);
       }
@@ -189,6 +198,7 @@ export class Conversation {
       if (this.turn === turn && !turn.resumed) this.logger.warn?.("[conversation] brain:", error.message);
     } finally {
       turn.draftDone = true;
+      this.#clearThinkingTimer(turn);
       if (this.turn === turn && turn.accepted) this.#releaseDraft(turn);
     }
   }
@@ -211,12 +221,14 @@ export class Conversation {
         this.reply.brainDone = true;
         if (!this.reply.activeSayId) this.#sayNext();
       } else {
+        this.#cancelThinking(turn);
         this.turn = null;
       }
     }
   }
 
   #speak(text, turn) {
+    this.#cancelThinking(turn);
     const id = `reply-${++this.replyNumber}`;
     const stream = new PassThrough();
     this.reply = { id, activeSayId: id, stream, text, queue: [], brainDone: false,
@@ -298,12 +310,14 @@ export class Conversation {
 
   #workerFailed(error) {
     this.logger.warn?.("[conversation] speech worker restarted after failure:", error.message);
+    this.#cancelThinking();
     if (this.reply) this.#stopReply();
     this.turn = null;
     this.#interrupt("worker failure");
   }
 
   #voiceDisconnected() {
+    this.#cancelThinking();
     if (this.reply) this.#stopReply();
     this.worker.dropQueuedAudio?.(this.ownerId, 0);
     this.worker.send({ op: "reset", speaker: this.ownerId });
@@ -317,14 +331,41 @@ export class Conversation {
     });
   }
 
-  #thinking(event) {
-    if (!this.stallClip || !this.turn || (event.speaker && event.speaker !== this.ownerId)) return;
-    const id = `stall-${this.replyNumber}-${Date.now()}`;
-    // The supplied PCM clip is cached by the caller and can play without waiting for TTS.
-    this.voice.play(id, Buffer.from(this.stallClip));
+  #scheduleThinking(turn) {
+    if (!this.stallClip || !turn.accepted || turn.resumed || turn.draftDone ||
+      turn.brainFirstWordAt !== null || turn.cuePlayed || turn.thinkingTimer) return;
+    turn.thinkingTimer = setTimeout(() => {
+      turn.thinkingTimer = null;
+      if (!this.started || this.turn !== turn || !turn.accepted || turn.resumed ||
+        turn.draftDone || turn.brainFirstWordAt !== null || turn.cuePlayed || this.reply) return;
+      // Count only time since acceptance, never time spent speculating during a pause.
+      if (this.now() - turn.endAt < THINKING_DELAY_MS) {
+        this.#scheduleThinking(turn);
+        return;
+      }
+      turn.cuePlayed = true;
+      turn.cueId = `stall-${turn.requestId}`;
+      this.voice.play(turn.cueId, Buffer.from(this.stallClip));
+    }, Math.max(1, THINKING_DELAY_MS - (this.now() - turn.endAt)));
+    turn.thinkingTimer.unref?.();
+  }
+
+  #clearThinkingTimer(turn) {
+    if (!turn) return;
+    clearTimeout(turn.thinkingTimer);
+    turn.thinkingTimer = null;
+  }
+
+  #cancelThinking(turn = this.turn) {
+    this.#clearThinkingTimer(turn);
+    if (turn?.cueId) {
+      turn.cueId = null;
+      this.voice.stopNow();
+    }
   }
 
   async #abortDraft() {
+    this.#cancelThinking();
     if (this.turn && !this.turn.accepted) await this.brain.interrupt().catch(() => {});
     this.turn = null;
   }
