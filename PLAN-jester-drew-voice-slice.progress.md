@@ -1,3 +1,4 @@
 # Jester Drew-only conversation slice progress
 
 - Task 1: Sent the first completed Luna sentence to Kokoro as soon as Drew's turn is accepted, then streamed later sentences in order through the same playback. Speculative speech remains silent; barge-in discards later output, and queued sentences do not count as heard. Code commits `8f44ce9` and `22d18a3`. Checked with `bash scripts/check.sh` (33 Node tests and 6 Python tests passed). Remaining: tasks 2–5.
+- Task 1 review fix: Kept the real Discord player alive across sentence gaps and excluded gap silence from the estimate of words heard. A real-player regression proves the first sentence plays before Luna finishes and a later sentence remains audible after a 300 ms gap. Code commit `69d7160`. Checked with `bash scripts/check.sh` (34 Node tests and 6 Python tests passed). Task 1 is complete; remaining: tasks 2–5.
