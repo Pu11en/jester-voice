@@ -242,6 +242,50 @@ test("addressed owner leave command is consumed by presence instead of sent to L
   });
 });
 
+test("brain failure waits for turn acceptance, plays the cached notice, and preserves owner leave", async () => {
+  const clip = Buffer.from([1, 2, 3, 4]);
+  const transcript = { rows: [], record(...row) { this.rows.push(row); } };
+  let leaves = 0;
+  const presence = { async handleOwnerTurn(text) { if (text === "Jester, leave") { leaves++; return true; } return false; } };
+  await withConversation({
+    brainAsk: async function* () { throw new Error("Codex unavailable"); },
+    presence,
+    transcript,
+  }, async ({ events, worker, voice, conversation }) => {
+    conversation.unavailableClip = clip;
+    events("pause", { prob: 0.8, text: "Question" });
+    await tick();
+    assert.equal(voice.played.length, 0, "a speculative failure does not speak before turn acceptance");
+
+    events("turn_end", { text: "Question?" });
+    await tick();
+    assert.equal(voice.played.length, 1);
+    assert.deepEqual(voice.played[0].stream, clip);
+    assert.equal(worker.sent.some((message) => message.op === "say"), false, "the fallback uses cached audio, not Kokoro or Luna");
+    assert.deepEqual(transcript.rows, [
+      ["owner", "Question?"],
+      ["Jester", "I can't reach Luna right now. My voice controls still work."],
+    ]);
+
+    events("turn_end", { text: "Jester, leave" });
+    await tick();
+    assert.equal(leaves, 1, "deterministic leave control remains available after brain failure");
+  });
+});
+
+test("owner speech interrupts the cached unavailable notice", async () => {
+  const clip = Buffer.from([1, 2, 3, 4]);
+  await withConversation({ brainAsk: async function* () { throw new Error("Codex unavailable"); } }, async ({ events, voice, conversation }) => {
+    conversation.unavailableClip = clip;
+    events("turn_end", { text: "Question?" });
+    await tick();
+    assert.equal(voice.played.length, 1);
+    events("speech_start");
+    assert.equal(voice.stopped, 1);
+    assert.equal(conversation.localClipId, null);
+  });
+});
+
 test("room transcript captures guest turns and only the heard part of Jester replies", async () => {
   const transcript = { rows: [], record(...row) { this.rows.push(row); } };
   await withConversation({ answers: ["One two three four five."], transcript }, async ({ events, worker }) => {

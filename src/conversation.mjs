@@ -36,6 +36,7 @@ function mergeText(first, second) {
  */
 export class Conversation {
   constructor({ worker, brain, voice, ownerId, presence = null, transcript = null, stallClip = null,
+    unavailableClip = null,
     logFile = "logs/turns.jsonl", now = () => performance.now(), logger = console } = {}) {
     if (!worker || !brain || !voice || !ownerId) throw new Error("worker, brain, voice, and ownerId are required");
     this.worker = worker;
@@ -45,6 +46,7 @@ export class Conversation {
     this.presence = presence;
     this.transcript = transcript;
     this.stallClip = stallClip;
+    this.unavailableClip = unavailableClip;
     this.logFile = logFile;
     this.now = now;
     this.logger = logger;
@@ -60,6 +62,10 @@ export class Conversation {
     this.onEvent = (event) => this.#event(event);
     this.onWorkerFatal = (error) => this.#workerFailed(error);
     this.onVoiceDisconnect = () => this.#voiceDisconnected();
+    this.onBrainFatal = (error) => {
+      this.logger.warn?.("[conversation] brain unavailable:", error.message);
+      if (this.turn && !this.turn.resumed) this.turn.brainFailed = true;
+    };
     this.onBrainFirstWord = (event) => {
       if (this.turn && event.requestId === this.turn.requestId && !this.turn.resumed) {
         this.turn.brainFirstWordAt ??= this.now();
@@ -67,6 +73,7 @@ export class Conversation {
       }
     };
     this.onPlayerState = (_oldState, newState) => {
+      if (newState.status === "idle") this.localClipId = null;
       if (newState.status === "idle" && this.reply?.streamEnded) this.#finishReply();
     };
   }
@@ -78,6 +85,7 @@ export class Conversation {
     this.worker.on("fatal", this.onWorkerFatal);
     this.voice.on?.("disconnect", this.onVoiceDisconnect);
     this.brain.on("firstWord", this.onBrainFirstWord);
+    this.brain.on("fatal", this.onBrainFatal);
     this.voice.player?.on("stateChange", this.onPlayerState);
   }
 
@@ -88,9 +96,14 @@ export class Conversation {
     this.worker.off("fatal", this.onWorkerFatal);
     this.voice.off?.("disconnect", this.onVoiceDisconnect);
     this.brain.off("firstWord", this.onBrainFirstWord);
+    this.brain.off("fatal", this.onBrainFatal);
     this.voice.player?.off("stateChange", this.onPlayerState);
     await this.#abortDraft();
     if (this.reply) this.#stopReply();
+    if (this.localClipId) {
+      this.localClipId = null;
+      this.voice.stopNow();
+    }
   }
 
   #event(event) {
@@ -124,6 +137,10 @@ export class Conversation {
   #speechStart() {
     this.ownerSpeechVersion += 1;
     this.#cancelThinking();
+    if (this.localClipId) {
+      this.localClipId = null;
+      this.voice.stopNow();
+    }
     if (this.reply) {
       const reply = this.reply;
       const stopStarted = this.now();
@@ -199,7 +216,10 @@ export class Conversation {
         if (turn.accepted) this.#releaseDraft(turn);
       }
     } catch (error) {
-      if (this.turn === turn && !turn.resumed) this.logger.warn?.("[conversation] brain:", error.message);
+      if (this.turn === turn && !turn.resumed) {
+        turn.brainFailed = true;
+        this.logger.warn?.("[conversation] brain:", error.message);
+      }
     } finally {
       turn.draftDone = true;
       this.#clearThinkingTimer(turn);
@@ -224,6 +244,8 @@ export class Conversation {
       if (this.reply?.turn === turn) {
         this.reply.brainDone = true;
         if (!this.reply.activeSayId) this.#sayNext();
+      } else if (turn.brainFailed && !turn.releasedCount) {
+        this.#playUnavailable(turn);
       } else {
         this.#cancelThinking(turn);
         this.turn = null;
@@ -320,7 +342,23 @@ export class Conversation {
     this.#interrupt("worker failure");
   }
 
+  #playUnavailable(turn) {
+    if (this.turn !== turn || !turn.accepted || turn.unavailablePlayed || !this.unavailableClip) return;
+    turn.unavailablePlayed = true;
+    this.#cancelThinking(turn);
+    this.turn = null;
+    const message = "I can't reach Luna right now. My voice controls still work.";
+    const id = `unavailable-${++this.replyNumber}`;
+    this.localClipId = id;
+    this.voice.play(id, Buffer.from(this.unavailableClip));
+    void this.transcript?.record("Jester", message);
+  }
+
   #voiceDisconnected() {
+    if (this.localClipId) {
+      this.localClipId = null;
+      this.voice.stopNow();
+    }
     this.#cancelThinking();
     if (this.reply) this.#stopReply();
     this.worker.dropQueuedAudio?.(this.ownerId, 0);
